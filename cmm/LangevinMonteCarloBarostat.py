@@ -36,23 +36,33 @@ class NPTLangevinMonteCarloBarostat(Langevin):
         rng=None,
         append_trajectory=False
     ):
-        super().__init__(
-            atoms,
-            timestep,
-            temperature,
-            friction,
-            fixcm,
-            temperature_K=temperature_K,
+        kwargs = dict(
+            friction=friction,
+            fixcm=fixcm,
             trajectory=trajectory,
             logfile=logfile,
             loginterval=loginterval,
-            communicator=communicator,
             rng=rng,
             append_trajectory=append_trajectory,
         )
+        if temperature_K is not None:
+            kwargs["temperature_K"] = temperature_K
+        else:
+            kwargs["temperature"] = temperature
+
+        try:
+            # older ASE (what the production runs used) accepts `communicator`
+            super().__init__(atoms, timestep, communicator=communicator, **kwargs)
+        except TypeError:
+            # newer ASE (>= ~3.26) removed it
+            super().__init__(atoms, timestep, **kwargs)
+
+        # store kT ourselves rather than relying on ASE's internal attribute name
+        self.kT = units.kB * temperature_K if temperature_K is not None else temperature
+
         self.pressure = pressure_au
         # scales random move
-        self.volume_scale = atoms.get_volume() * 0.01 if volume_scale is None else volume_scale  
+        self.volume_scale = atoms.get_volume() * 0.01 if volume_scale is None else volume_scale
         self.bsinterval = bsinterval  # monte carlo move interval
 
         self.num_attempted = 0
@@ -87,7 +97,7 @@ class NPTLangevinMonteCarloBarostat(Langevin):
             # accept or reject
             dE = new_energy - old_energy
             pdV = self.pressure * dV #* 1e30 * units.J
-            kT = self.temp  # kT
+            kT = self.kT  # kT
             w = dE + pdV - natoms * kT * np.log(new_volume / old_volume)
             if (w > 0) and (self.rng.uniform() > np.exp(-w / kT)):
                 # reject
