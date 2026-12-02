@@ -41,6 +41,7 @@ from .short_range import (
     computeShortRangeTwoCenterDampFactors,
     computeShortRangePolarizationDampFactors
 )
+from .gsc import computeGSCBumpFromPairs
 from .dispersion import computeDispersionFromPairs, computeLongRangeDispersionCorrection
 # from .ewald import Ewald
 from .electrostatics import computeDampFactorsErfc, computeDampFactorsErf
@@ -51,16 +52,23 @@ import time, os
 from contextlib import contextmanager
 
 PROFILE = int(os.environ.get('CMM_PROFILE', 0))
+NSIGHT_TRACE = int(os.environ.get('CMM_NSIGHT_TRACE', 0))
 
-if PROFILE:
+if NSIGHT_TRACE:
+    @contextmanager
+    def timer(name: str = ''):
+        torch.cuda.nvtx.range_push(f"CMM Step {name}")
+        yield
+        torch.cuda.nvtx.range_pop()
+elif PROFILE:
     @contextmanager
     def timer(name: str = ''):
         torch.cuda.synchronize()
-        # torch.cuda.nvtx.range_push(f"CMM Step {name}")
+        torch.cuda.nvtx.range_push(f"CMM Step {name}")
         start = time.perf_counter()
         yield
         torch.cuda.synchronize()
-        # torch.cuda.nvtx.range_pop()
+        torch.cuda.nvtx.range_pop()
         elapsed = 1000 * (time.perf_counter() - start)
         if name:
             print(f"[{name}] elapsed: {elapsed:.6f} ms")
@@ -226,29 +234,8 @@ class System(nn.Module):
             return
         maxBoxLen = torch.max(torch.norm(box, dim=1)).item()
         # Find appropriate ewald parameters. This should really be done by the CM.
-        self.alpha_ewald = math.sqrt(-math.log10(2 * self.ewald_tolerance)) / self.cutoff_lr
+        self.alpha_ewald = math.sqrt(-math.log(2 * self.ewald_tolerance)) / self.cutoff_lr # This is the version consistent with OpenMM.
 
-        # if self.use_pme and self.use_customized_ops:
-        #     self.k_max = 2 * self.alpha_ewald * torch.norm(box, dim=1).max().item() / (3 * self.ewald_tolerance ** (1/5))
-        # else:
-        #     self.k_max = 50
-        #     for i in range(2, 50):
-        #         error_estimate = (i * math.sqrt(maxBoxLen * self.alpha_ewald) / 20.0) * math.exp(-torch.pi * torch.pi * i * i / (maxBoxLen * self.alpha_ewald * maxBoxLen * self.alpha_ewald))
-        #         if error_estimate < self.ewald_tolerance:
-        #             self.k_max = i
-        #             break
-            
-        
-        # print(f"K Max in Ewald/PME: {self.k_max}")
-        
-        # if self.use_pme and self.use_customized_ops:
-        #     self.ewald = PME(self.alpha_ewald, self.k_max, 2, self.use_customized_ops, return_fields=True).to(
-        #         device=box.device, dtype=box.dtype
-        #     )
-        # else:
-        #     self.ewald = Ewald(self.alpha_ewald, self.k_max, 2, self.use_customized_ops, return_fields=True).to(device=box.device, dtype=box.dtype)
-        #     if not self.use_customized_ops:
-        #         self.ewald = torch.compile(self.ewald)
         if self.use_pme:
             self.k_max = 2 * self.alpha_ewald * torch.norm(box, dim=1).max().item() / (3 * self.ewald_tolerance ** (1/5))
         else:
@@ -259,8 +246,7 @@ class System(nn.Module):
                     self.k_max = i
                     break
             
-        
-        print(f"K Max in Ewald/PME: {self.k_max}")
+        #print(f"K Max in Ewald/PME: {self.k_max}")
         
         if self.use_pme:
             self.ewald = PME(self.alpha_ewald, self.k_max, 2, self.use_customized_ops, return_fields=True).to(
@@ -475,6 +461,7 @@ class System(nn.Module):
             ene_xpol = torch.zeros((), device=coords.device)
             ene_pauli = torch.zeros((), device=coords.device)
             ene_disp = torch.zeros((), device=coords.device)
+            ene_gsc = torch.zeros((), device=coords.device)
             # these two variables are used in evaluate fd-morse
             efield = torch.zeros((self.natoms, 3), device=coords.device, dtype=coords.dtype)
             dq_a = torch.zeros(self.natoms, device=coords.device, dtype=coords.dtype)
@@ -730,7 +717,35 @@ class System(nn.Module):
                     self.pol_group_segment_indices, 
                     reduce='sum'
                 )
-            
+            #Gaussian Softcore potential for alchemical MD
+            with timer("GSC"):
+                if hasattr(self, 'gsc_alpha_atomic'):
+                    gsc_relevant_mask = (
+                        (self.gsc_alpha_atomic[pairs_lr[:, 0]] != 0.0)
+                        | (self.gsc_alpha_atomic[pairs_lr[:, 1]] != 0.0)
+                    )
+                    gsc_relevant_pairs = pairs_lr[gsc_relevant_mask]
+
+                    gsc_boxInv = torch.linalg.inv_ex(box)[0] if box is not None else None
+                    gsc_distVecs = applyPBC(
+                        coords[gsc_relevant_pairs[:, 1]] - coords[gsc_relevant_pairs[:, 0]], box, gsc_boxInv
+                    )
+                    gsc_dists_all = torch.norm(gsc_distVecs, dim=1)
+                    gsc_mask_sr = gsc_dists_all < self.cutoff_sr
+                    gsc_pairs_sr = gsc_relevant_pairs[gsc_mask_sr]
+                    gsc_dists_sr = gsc_dists_all[gsc_mask_sr]
+                    gsc_switch_sr = self.switch_func_sr(gsc_dists_sr)
+
+                    gsc_alpha_i = self.gsc_alpha_atomic[gsc_pairs_sr[:, 0]]
+                    gsc_alpha_j = self.gsc_alpha_atomic[gsc_pairs_sr[:, 1]]
+                    gsc_pairwise = computeGSCBumpFromPairs(
+                        gsc_dists_sr, gsc_alpha_i, gsc_alpha_j,
+                        self.gsc_beta, self.gsc_r_min, self.gsc_X,
+                        gsc_switch_sr,
+                    )
+                    ene_gsc = torch.sum(gsc_pairwise)
+                else:
+                    ene_gsc = torch.zeros((), device=coords.device)
             with timer("Ewald (recip)"):
                 ewald_results = self.ewald(coords, box, mono, dipo, quad)
                 ene_ewald = ewald_results[0]
@@ -740,6 +755,7 @@ class System(nn.Module):
             ene_elec = ene_ewald + ene_perm_elec_real
             epot = epot_real + ewald_potential
             efield = efield_real + ewald_field
+            self.last_efield = efield.detach() #REMOVE LATER. JUST FOR ANALYSIS
 
             if self.use_polarization:
                 with timer("Polarization"):
@@ -919,7 +935,8 @@ class System(nn.Module):
             "ct_direct": ene_ct_direct,
             "xpol": ene_xpol,
             "pauli": ene_pauli,
-            "disp": ene_disp
+            "disp": ene_disp,
+            "gsc": ene_gsc
         }
 
         ene_total = torch.zeros((), device=coords.device)
