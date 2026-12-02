@@ -96,15 +96,7 @@ class CMMPolarization(nn.Module):
 
     def set_ewald(self, alpha_ewald, k_max, device, dtype):
         self.alpha_ewald = alpha_ewald
-        # if self.use_pme and self.use_customized_ops:
-        #     self.ewald = PME(alpha_ewald, k_max, 1, True, True)
-        # else:
-        #     self.ewald = Ewald(alpha_ewald, k_max, 1, self.use_customized_ops, True).to(device=device, dtype=dtype)
-        #     if not self.use_customized_ops:
-        #         self.ewald = torch.compile(self.ewald)
-        # self._set_ewald = True
-        self.alpha_ewald = alpha_ewald
-        if self.use_pme:   # <-- was: if self.use_pme and self.use_customized_ops:
+        if self.use_pme:  
             self.ewald = PME(alpha_ewald, k_max, 1, self.use_customized_ops, True).to(device=device, dtype=dtype)
         else:
             self.ewald = Ewald(alpha_ewald, k_max, 1, self.use_customized_ops, True).to(device=device, dtype=dtype)
@@ -140,6 +132,10 @@ class CMMPolarization(nn.Module):
         c = torch.linalg.solve(G, t)   # (m,)
         self.guess_solution = self.output_cache[1:].T @ c  # (d,)
 
+    @staticmethod
+    def project_out_fixed_dof(vec: torch.Tensor, keep_mask: torch.Tensor) -> torch.Tensor:
+        return torch.where(keep_mask, vec, 0.0)
+        
     def forward(
         self,
         coords,
@@ -151,18 +147,43 @@ class CMMPolarization(nn.Module):
         **kwargs
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         with timer("  ***POL-INV-ALPHA"):
-            inverse_polarizabilities = torch.inverse(polarizabilities)
-        
+            alpha_diag_sum = polarizabilities[:, 0, 0] + polarizabilities[:, 1, 1] + polarizabilities[:, 2, 2]
+            zero_dipole_mask = alpha_diag_sum == 0.0
+            zero_charge_mask = eta == 0.0
+
+            polarizabilities_safe = polarizabilities.clone()
+            if zero_dipole_mask.any():
+                safe_placeholder = torch.eye(3, device=polarizabilities.device, dtype=polarizabilities.dtype)
+                polarizabilities_safe[zero_dipole_mask] = safe_placeholder
+            inverse_polarizabilities = torch.inverse(polarizabilities_safe)
+
+            charge_mask_float = zero_charge_mask.to(polarizabilities.dtype)
+            group_min = segment_csr(charge_mask_float[self.pol_group_indices_a], self.pol_group_segment_indices, reduce='min')
+            group_fully_masked = group_min == 1.0
+
+            # Build the single flat keep_mask ONCE here, not per CG iteration.
+            # This is the only place boolean-index assignment happens now --
+            # _proj() itself is a single cheap torch.where() call per use.
+            keep_mask = torch.ones(self.natoms*4 + self.n_pol_groups, dtype=torch.bool, device=polarizabilities.device)
+            keep_mask[:self.natoms][zero_charge_mask] = False
+            dipole_keep = keep_mask[self.natoms:self.natoms*4].view(self.natoms, 3)
+            dipole_keep[zero_dipole_mask] = False
+            if group_fully_masked.any():
+                keep_mask[self.natoms*4:][group_fully_masked] = False
+
         with torch.no_grad():
             with timer("  ***POL-EXTRAPOLATE"):
                 self.get_extrapolated_guess_from_outputs()
                 guess_solution = self.guess_solution if self.n_solves >= self.n_extrapolate_from else guess
 
             with timer("  ***POL-SOLVE"):
-                induced_multipoles, _ = self.solve(
-                    coords, box, b_vector, guess_solution, 
-                    eta, polarizabilities, inverse_polarizabilities, **kwargs
+                 induced_multipoles, _ = self.solve(
+                    coords, box, b_vector, guess_solution,
+                    eta, polarizabilities, inverse_polarizabilities,
+                    keep_mask=keep_mask,
+                    **kwargs
                 )
+ 
                 
             with timer("  ***POL-STORE"):
                 self.store_output(induced_multipoles)
@@ -170,50 +191,57 @@ class CMMPolarization(nn.Module):
         with timer("  ***POL-ENERGY"):
             ene = self.compute_polarization_energy(coords, box, induced_multipoles, b_vector, eta, inverse_polarizabilities, **kwargs)
         return ene, induced_multipoles
-
     def solve(
-        self,
-        coords, box, b, x0, eta, polarizabilities,
-        inverse_polarizabilities=None,
-        **kwargs
-    ):
-        with timer("  POL-SCF-INIT"):
-            x = x0
-            r = b - self.compute_product_with_polarization_matrix(coords, box, x, eta, inverse_polarizabilities, **kwargs)
-            z = self.direct_polarization_guess_with_charge(r, polarizabilities, eta)
-            p = z.clone()
-            rz = torch.dot(r, z)
+            self,
+            coords, box, b, x0, eta, polarizabilities,
+            inverse_polarizabilities=None,
+            **kwargs
+        ):
+            keep_mask = kwargs.get('keep_mask', None)
+            any_masking = keep_mask is not None and (~keep_mask).any()
 
-            b_norm = torch.norm(b)
-            tol = torch.max(self.rtol*b_norm, self.atol*torch.ones_like(b_norm))
-        
-        with timer("  POL-SCF-ITER"):
-            converged = False
-            for niter in range(1, self.maxiter+1):
-                Ap = self.compute_product_with_polarization_matrix(coords, box, p, eta, inverse_polarizabilities, **kwargs)
-                a = rz / torch.dot(p, Ap)
-                x = x + a * p
-                r = r - a * Ap
-
-                if (torch.max(torch.abs(r)) <= tol).all():
-                    converged = True
-                    break
-
-                z = self.direct_polarization_guess_with_charge(r, polarizabilities, eta)
-                rz_new = torch.dot(r, z)
-                p = z + rz_new / rz * p
-                rz = rz_new
-
-        if self.verbose:
-            suffix = 'success' if converged else 'reached maxiter'
-            print(f"Terminated in {niter} steps ({suffix}).")
-
-        info = {
-            "niter": niter,
-            "converged": converged
-        }
-
-        return x, info
+            def _proj(v):
+                if any_masking:
+                    return self.project_out_fixed_dof(v, keep_mask)
+                return v
+ 
+            with timer("  POL-SCF-INIT"):
+                x = _proj(x0)
+                r = _proj(b - self.compute_product_with_polarization_matrix(coords, box, x, eta, inverse_polarizabilities, **kwargs))
+                z = _proj(self.direct_polarization_guess_with_charge(r, polarizabilities, eta))
+                p = z.clone()
+                rz = torch.dot(r, z)
+ 
+                b_norm = torch.norm(b)
+                tol = torch.max(self.rtol*b_norm, self.atol*torch.ones_like(b_norm))
+ 
+            with timer("  POL-SCF-ITER"):
+                converged = False
+                for niter in range(1, self.maxiter+1):
+                    Ap = _proj(self.compute_product_with_polarization_matrix(coords, box, p, eta, inverse_polarizabilities, **kwargs))
+                    a = rz / torch.dot(p, Ap)
+                    x = _proj(x + a * p)
+                    r = _proj(r - a * Ap)
+ 
+                    if (torch.max(torch.abs(r)) <= tol).all():
+                        converged = True
+                        break
+ 
+                    z = _proj(self.direct_polarization_guess_with_charge(r, polarizabilities, eta))
+                    rz_new = torch.dot(r, z)
+                    p = _proj(z + rz_new / rz * p)
+                    rz = rz_new
+ 
+            if self.verbose:
+                suffix = 'success' if converged else 'reached maxiter'
+                print(f"Terminated in {niter} steps ({suffix}).")
+ 
+            info = {
+                "niter": niter,
+                "converged": converged
+            }
+ 
+            return x, info
     
     def compute_product_with_polarization_matrix(
         self, 
